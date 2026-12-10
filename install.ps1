@@ -150,8 +150,187 @@ if (-not $IsLocalRepoInstall) {
     $ManifestUrl = "$Origin/update-manifest.json"
     Write-Step "Fetching latest stable release manifest from $ManifestUrl..."
     $Manifest = Invoke-RestMethod -Uri $ManifestUrl -UseBasicParsing
-    if (-not $Manifest.bundle -or -not $Manifest.bundle.url -or -not $Manifest.bundle.sha256) {
-        throw "Invalid release manifest returned by $ManifestUrl."
+    if (-not $Manifest.bundle -or -not $Manifest.bundle.url -or -not $Manifest.bundle.sha256 -or -not $Manifest.bundle.fileName) {
+        throw "Invalid release manifest returned by $ManifestUrl. Required: version, bundle.url, bundle.fileName, bundle.sha256."
+    }
+    if ($Manifest.bundle.fileName -match '[\\/]' -or $Manifest.bundle.fileName -match '\.\.') {
+        throw "Invalid bundle.fileName in release manifest; path components are not allowed."
+    }
+    if ($Manifest.bundle.sha256 -notmatch '^[A-Fa-f0-9]{64}
+
+    $TempDir = Join-Path $env:TEMP ("nowgoat-pkg-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
+
+    try {
+        $BundleUrl = if ($Manifest.bundle.url -match '^https?://') { $Manifest.bundle.url } else { "$Origin$($Manifest.bundle.url)" }
+        $ArchivePath = Join-Path $TempDir $Manifest.bundle.fileName
+        Write-Step "Downloading NOWGOAT v$($Manifest.version) ($($Manifest.bundle.fileName))..."
+        Invoke-WebRequest -Uri $BundleUrl -OutFile $ArchivePath -UseBasicParsing
+
+        $ActualSha = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $ExpectedSha = $Manifest.bundle.sha256.Trim().ToLowerInvariant()
+        if ($ActualSha -ne $ExpectedSha) {
+            throw "SHA-256 verification failed ($ActualSha != $ExpectedSha). Aborting installation."
+        }
+        Write-Ok "Verified SHA-256 checksum ($ActualSha)"
+
+        $ExtractDir = Join-Path $TempDir "extracted"
+        Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
+
+        # Accept either a flat release archive or a single enclosing project folder.
+        $ExtractedEntry = Join-Path $ExtractDir "bin\nowgoat.mjs"
+        if (-not (Test-Path $ExtractedEntry)) {
+            $NestedDirs = @(Get-ChildItem -Path $ExtractDir -Directory)
+            if ($NestedDirs.Count -eq 1 -and (Test-Path (Join-Path $NestedDirs[0].FullName "bin\nowgoat.mjs"))) {
+                $ExtractDir = $NestedDirs[0].FullName
+            }
+        }
+        if (-not (Test-Path (Join-Path $ExtractDir "bin\nowgoat.mjs"))) {
+            throw "Release archive is invalid: expected bin\nowgoat.mjs at its root (or inside one enclosing folder)."
+        }
+
+        # Safe upgrade with atomic backup & rollback
+        if (Test-Path $BackupDir) {
+            Remove-Item -Recurse -Force $BackupDir
+        }
+        if (Test-Path $AppDir) {
+            Move-Item -Path $AppDir -Destination $BackupDir -Force
+        }
+
+        try {
+            New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
+            Copy-Item -Path (Join-Path $ExtractDir "*") -Destination $AppDir -Recurse -Force
+        } catch {
+            Write-Warn "Staging failed; rolling back previous installation..."
+            if (Test-Path $AppDir) { Remove-Item -Recurse -Force $AppDir }
+            if (Test-Path $BackupDir) { Move-Item -Path $BackupDir -Destination $AppDir -Force }
+            throw
+        }
+    } finally {
+        if (Test-Path $TempDir) {
+            Remove-Item -Recurse -Force $TempDir
+        }
+    }
+    Write-Ok "Staged NOWGOAT v$($Manifest.version) to $AppDir"
+} else {
+    Write-Ok "Using local NOWGOAT workspace at $LocalScriptRoot"
+}
+
+# Optional SHA-256 verified Windows Desktop EXE placement
+if ($InstallerExePath) {
+    if (-not (Test-Path $InstallerExePath)) {
+        throw "InstallerExePath not found: $InstallerExePath"
+    }
+    $ActualHash = (Get-FileHash -Path $InstallerExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($ExpectedSha256 -and ($ActualHash -ne $ExpectedSha256.Trim().ToLowerInvariant())) {
+        throw "SHA-256 checksum mismatch for $InstallerExePath (actual $ActualHash)"
+    }
+    Copy-Item -Path $InstallerExePath -Destination (Join-Path $AppProgramsDir "NOWGOAT.exe") -Force
+    Write-Ok "Verified and copied NOWGOAT.exe to $AppProgramsDir"
+}
+
+# Verify the expected CLI entry point before running package-manager commands.
+$EntryMjs = Join-Path $TargetInstallRoot "bin\nowgoat.mjs"
+if (-not (Test-Path $EntryMjs)) {
+    throw "NOWGOAT CLI entry point was not found: $EntryMjs. The release bundle layout is incorrect."
+}
+
+# 5. Install runtime dependencies (with automatic rollback on failure)
+Push-Location $TargetInstallRoot
+try {
+    Write-Step "Installing runtime dependencies (preserving $DataDir)..."
+    if (Test-Path (Join-Path $TargetInstallRoot "package-lock.json")) {
+        & npm ci --omit=dev --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) {
+            & npm install --omit=dev --no-audit --no-fund
+        }
+    } else {
+        & npm install --omit=dev --no-audit --no-fund
+    }
+    if ($LASTEXITCODE -ne 0) {
+        if (-not $IsLocalRepoInstall -and (Test-Path $BackupDir)) {
+            Pop-Location
+            Write-Warn "Dependency install failed; rolling back to previous version..."
+            if (Test-Path $AppDir) { Remove-Item -Recurse -Force $AppDir }
+            Move-Item -Path $BackupDir -Destination $AppDir -Force
+            Push-Location $TargetInstallRoot
+        }
+        throw "npm dependency installation failed with exit code $LASTEXITCODE"
+    }
+    if (Test-Path $BackupDir) {
+        Remove-Item -Recurse -Force $BackupDir
+    }
+    Write-Ok "Dependencies installed cleanly"
+} finally {
+    Pop-Location
+}
+
+# 6. Register CLI shims in %LOCALAPPDATA%\Programs\nowgoat\bin
+$CmdShim = @"
+@echo off
+setlocal
+node "$EntryMjs" %*
+"@
+Set-Content -Path (Join-Path $BinDir "nowgoat.cmd") -Value $CmdShim -Encoding ASCII
+
+# Do not create a .ps1 command shim: PowerShell resolves nowgoat.ps1 before
+# nowgoat.cmd, which triggers execution-policy errors on many Windows PCs.
+# Remove only the obsolete NOWGOAT shim created by previous installer versions.
+$OldPsShim = Join-Path $BinDir "nowgoat.ps1"
+if (Test-Path $OldPsShim) {
+    Remove-Item -Path $OldPsShim -Force
+}
+Write-Ok "Registered nowgoat.cmd in $BinDir"
+
+# 7. Update User PATH cleanly without duplication
+$CurrentUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+$PathParts = @()
+if ($CurrentUserPath) {
+    $PathParts = $CurrentUserPath -split ';' | Where-Object { $_ -and $_.Trim() -ne '' }
+}
+# Put NOWGOAT's own bin directory first so an older npm-global nowgoat
+# installation cannot shadow this installation. Preserve all other PATH entries.
+$PathParts = @($PathParts | Where-Object { $_.TrimEnd('\\') -ine $BinDir.TrimEnd('\\') })
+$NewPathParts = @($BinDir) + $PathParts
+$NewPath = $NewPathParts -join ';'
+[Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+
+$ProcessPathParts = @($env:Path -split ';' | Where-Object { $_ -and $_.Trim() -ne '' })
+$ProcessPathParts = @($ProcessPathParts | Where-Object { $_.TrimEnd('\\') -ine $BinDir.TrimEnd('\\') })
+$env:Path = (@($BinDir) + $ProcessPathParts) -join ';'
+Write-Ok "Prioritized NOWGOAT's launcher directory in User and current-session PATH"
+
+# 8. Create Start Menu shortcut
+try {
+    $Shell = New-Object -ComObject WScript.Shell
+    $Shortcut = $Shell.CreateShortcut($StartMenuShortcut)
+    $DesktopExe = Join-Path $AppProgramsDir "NOWGOAT.exe"
+    if (Test-Path $DesktopExe) {
+        $Shortcut.TargetPath = $DesktopExe
+    } else {
+        $Shortcut.TargetPath = "powershell.exe"
+        $Shortcut.Arguments = "-NoExit -Command `"nowgoat --cli`""
+    }
+    $Shortcut.WorkingDirectory = $TargetInstallRoot
+    $Shortcut.Description = "NOWGOAT AI Development Environment"
+    $Shortcut.Save()
+    Write-Ok "Created Start Menu shortcut at $StartMenuShortcut"
+} catch {
+    Write-Warn "Unable to create Start Menu shortcut: $_"
+}
+
+# 9. Verify installation via nowgoat doctor
+Write-Step "Verifying installation (nowgoat doctor)..."
+& node $EntryMjs doctor
+Write-Ok "NOWGOAT installation verified!"
+
+# 10. Start Phase 2 (Two-terminal cryptographic pairing + Firebase Auth)
+if (-not $SkipBootstrap -and -not $Update) {
+    Write-Step "Starting NOWGOAT Device Pairing & Onboarding..."
+    & node $EntryMjs --bootstrap-pair
+}
+) {
+        throw "Invalid bundle SHA-256 in release manifest; expected exactly 64 hexadecimal characters."
     }
 
     $TempDir = Join-Path $env:TEMP ("nowgoat-pkg-" + [Guid]::NewGuid().ToString("N"))
