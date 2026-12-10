@@ -290,13 +290,13 @@ if ($CurrentUserPath) {
 }
 # Put NOWGOAT's own bin directory first so an older npm-global nowgoat
 # installation cannot shadow this installation. Preserve all other PATH entries.
-$PathParts = @($PathParts | Where-Object { $_.TrimEnd('\\') -ine $BinDir.TrimEnd('\\') })
+$PathParts = @($PathParts | Where-Object { $_.TrimEnd([char]92) -ine $BinDir.TrimEnd([char]92) })
 $NewPathParts = @($BinDir) + $PathParts
 $NewPath = $NewPathParts -join ';'
 [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
 
 $ProcessPathParts = @($env:Path -split ';' | Where-Object { $_ -and $_.Trim() -ne '' })
-$ProcessPathParts = @($ProcessPathParts | Where-Object { $_.TrimEnd('\\') -ine $BinDir.TrimEnd('\\') })
+$ProcessPathParts = @($ProcessPathParts | Where-Object { $_.TrimEnd([char]92) -ine $BinDir.TrimEnd([char]92) })
 $env:Path = (@($BinDir) + $ProcessPathParts) -join ';'
 Write-Ok "Prioritized NOWGOAT's launcher directory in User and current-session PATH"
 
